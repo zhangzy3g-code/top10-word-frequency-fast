@@ -90,7 +90,10 @@ function selectTopTen(candidates) {
     candidates.sort((x, y) => y[2] - x[2] || compareCandidates(x, y));
     return candidates;
   }
-  // The 10th-highest count.
+  // The 10th-highest count. topCounts stays ascending; a new entry is
+  // inserted by shifting the smaller ones left instead of re-sorting all
+  // ten on every update (which is every candidate when counts arrive in
+  // increasing order).
   const topCounts = [];
   for (const c of candidates) {
     const v = c[2];
@@ -98,27 +101,44 @@ function selectTopTen(candidates) {
       topCounts.push(v);
       if (topCounts.length === 10) topCounts.sort((p, q) => p - q);
     } else if (v > topCounts[0]) {
-      topCounts[0] = v;
-      topCounts.sort((p, q) => p - q);
+      let k = 0;
+      while (k < 9 && topCounts[k + 1] < v) {
+        topCounts[k] = topCounts[k + 1];
+        k++;
+      }
+      topCounts[k] = v;
     }
   }
   const threshold = topCounts[0];
+  // One pass: collect the words above the threshold, and keep only the ten
+  // lexicographically smallest words tied at it (at most ten can be needed,
+  // since at most nine words are above the 10th-highest count). A tie group
+  // can hold tens of thousands of words; materialising all of them just to
+  // scan them again would allocate an array that size for nothing.
   const greater = [];
-  const tied = [];
+  const chosen = [];
   for (const c of candidates) {
-    if (c[2] > threshold) greater.push(c);
-    else if (c[2] === threshold) tied.push(c);
+    if (c[2] > threshold) {
+      greater.push(c);
+    } else if (c[2] === threshold) {
+      if (chosen.length < 10) {
+        chosen.push(c);
+        if (chosen.length === 10) chosen.sort(compareCandidates);
+      } else if (compareCandidates(c, chosen[9]) < 0) {
+        // Insert into the sorted ten, dropping the previous largest.
+        let k = 9;
+        while (k > 0 && compareCandidates(c, chosen[k - 1]) < 0) {
+          chosen[k] = chosen[k - 1];
+          k--;
+        }
+        chosen[k] = c;
+      }
+    }
   }
   const need = 10 - greater.length;
-  const chosen = [];
-  for (const c of tied) {
-    if (chosen.length < need) {
-      chosen.push(c);
-      if (chosen.length === need) chosen.sort(compareCandidates);
-    } else if (compareCandidates(c, chosen[need - 1]) < 0) {
-      chosen[need - 1] = c;
-      chosen.sort(compareCandidates);
-    }
+  if (chosen.length > need) {
+    chosen.sort(compareCandidates); // no-op cost when already sorted (<=10)
+    chosen.length = need;
   }
   const out = greater.concat(chosen);
   out.sort((x, y) => y[2] - x[2] || compareCandidates(x, y));
@@ -140,6 +160,12 @@ function solveByScanning(buf) {
   let keysB = new Uint32Array(capacity);
   let counts = new Uint32Array(capacity);
   let mask = capacity - 1;
+  // Fibonacci hashing: the slot is the TOP bits of the multiplicative hash,
+  // not the low bits a mask would take. Encoded short words share large
+  // powers of 27 as factors (a one-letter word's first half is a multiple of
+  // 27^5), so their low bits are highly structured and would cluster under
+  // masking; the top bits of the product depend on every input bit.
+  let shift = 32 - Math.log2(capacity); // capacity is a power of two
   const usedSlots = [];
   const longWords = new Map();
 
@@ -147,13 +173,14 @@ function solveByScanning(buf) {
     const oldA = keysA, oldB = keysB, oldCounts = counts, oldUsed = usedSlots.slice();
     capacity <<= 1;
     mask = capacity - 1;
+    shift--;
     keysA = new Uint32Array(capacity);
     keysB = new Uint32Array(capacity);
     counts = new Uint32Array(capacity);
     usedSlots.length = 0;
     for (const slot of oldUsed) {
       const a = oldA[slot], b = oldB[slot];
-      let s = Math.imul(a ^ Math.imul(b, 0x9e3779b1), 2654435761) & mask;
+      let s = Math.imul(a ^ Math.imul(b, 0x9e3779b1), 2654435761) >>> shift;
       while (counts[s] !== 0) s = (s + 1) & mask;
       keysA[s] = a;
       keysB[s] = b;
@@ -192,7 +219,7 @@ function solveByScanning(buf) {
     }
     a *= POW27[6 - la];
     b *= POW27[6 - lb];
-    let slot = Math.imul(a ^ Math.imul(b, 0x9e3779b1), 2654435761) & mask;
+    let slot = Math.imul(a ^ Math.imul(b, 0x9e3779b1), 2654435761) >>> shift;
     for (;;) {
       if (counts[slot] === 0) {
         keysA[slot] = a;
